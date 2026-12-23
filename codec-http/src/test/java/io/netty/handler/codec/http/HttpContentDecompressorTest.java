@@ -29,12 +29,15 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.compression.Brotli;
+import io.netty.handler.codec.compression.DecompressionException;
 import io.netty.handler.codec.compression.SnappyFrameEncoder;
 import io.netty.handler.codec.compression.ZlibCodecFactory;
 import io.netty.handler.codec.compression.ZlibWrapper;
 import io.netty.handler.codec.compression.Zstd;
 import io.netty.util.ReferenceCountUtil;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -54,10 +57,12 @@ import java.util.zip.GZIPOutputStream;
 import java.util.zip.Inflater;
 import java.util.zip.InflaterInputStream;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class HttpContentDecompressorTest {
@@ -72,6 +77,10 @@ public class HttpContentDecompressorTest {
      * Upper bound for the bytes that may be in use at once while a body is decompressed and streamed.
      */
     private static final long STREAMED_MEMORY_BOUND = 1024 * 1024;
+
+    private static final int BOMB_SIZE = 512 * 1024;
+
+    private static final int MAX_ALLOCATION = 64 * 1024;
 
     // See https://github.com/netty/netty/issues/8915.
     @Test
@@ -186,6 +195,113 @@ public class HttpContentDecompressorTest {
         assertEquals((long) chunkSize * numberOfChunks, incomingHandler.total);
     }
 
+    @Test
+    public void testBrotliDecodingHonorsMaxAllocationAsOutputCap() throws Exception {
+        Assumptions.assumeTrue(Brotli.isAvailable(),
+                "brotli4j native library not available on this platform");
+
+        byte[] payload = new byte[128 * 1024];
+        for (int i = 0; i < payload.length; i++) {
+            payload[i] = (byte) (i % 251);
+        }
+        byte[] compressed = brotliCompress(payload, new Encoder.Parameters().setQuality(4));
+
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpBrotliDecoder(64));
+        try {
+            assertTrue(channel.writeInbound(Unpooled.wrappedBuffer(compressed)));
+
+            ByteArrayOutputStream decompressed = new ByteArrayOutputStream();
+            int contentChunks = 0;
+            ByteBuf buf;
+            while ((buf = channel.readInbound()) != null) {
+                try {
+                    contentChunks++;
+                    assertTrue(buf.readableBytes() <= 64);
+                    buf.readBytes(decompressed, buf.readableBytes());
+                } finally {
+                    buf.release();
+                }
+            }
+
+            assertThat(decompressed.toByteArray())
+                    .as("decompressed bytes must match original payload")
+                    .isEqualTo(payload);
+            assertThat(contentChunks)
+                    .as("expected many small chunks when maxAllocation=64 caps output size")
+                    .isGreaterThan(100);
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    public void testNegativeMaxAllocationIsRejected() {
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() {
+                new HttpContentDecompressor(-1);
+            }
+        });
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() {
+                new HttpContentDecompressor(true, -1);
+            }
+        });
+    }
+
+    @ParameterizedTest
+    @MethodSource("encodings")
+    public void testDecompressionBombIsRejected(String encoding) throws Exception {
+        byte[] body = compressZeros(encoding, BOMB_SIZE);
+        assertBombRejected(new HttpContentDecompressor(MAX_ALLOCATION), encoding, body, body.length);
+        assertBombRejected(new HttpContentDecompressor(true, MAX_ALLOCATION), encoding, body, body.length);
+        assertBombRejected(new HttpContentDecompressor(MAX_ALLOCATION), encoding, body, 32);
+    }
+
+    @ParameterizedTest
+    @MethodSource("encodings")
+    public void testDecompressionIsUnlimitedByDefault(String encoding) throws Exception {
+        byte[] body = compressZeros(encoding, BOMB_SIZE);
+        assertEquals(BOMB_SIZE,
+                decompressInChunks(new HttpContentDecompressor(), encoding, body, body.length).length);
+        assertEquals(BOMB_SIZE,
+                decompressInChunks(new HttpContentDecompressor(0), encoding, body, body.length).length);
+    }
+
+    @ParameterizedTest
+    @MethodSource("encodings")
+    public void testBodyUpToMaxAllocationIsFullyDecompressed(String encoding) throws Exception {
+        byte[] body = compressZeros(encoding, MAX_ALLOCATION);
+        assertEquals(MAX_ALLOCATION,
+                decompressInChunks(new HttpContentDecompressor(MAX_ALLOCATION), encoding, body, body.length).length);
+    }
+
+    @Test
+    public void testAllocationGuardReportsOverflowOnce() {
+        final EmbeddedChannel channel = new EmbeddedChannel(new HttpDecompressionAllocationGuard(8));
+
+        assertTrue(channel.writeInbound(Unpooled.wrappedBuffer(new byte[8])));
+        ByteBuf atLimit = channel.readInbound();
+        assertEquals(8, atLimit.readableBytes());
+        atLimit.release();
+
+        final ByteBuf overflow = Unpooled.buffer(1).writeByte(0);
+        assertThrows(DecompressionException.class, new Executable() {
+            @Override
+            public void execute() {
+                channel.writeInbound(overflow);
+            }
+        });
+        assertEquals(0, overflow.refCnt());
+
+        ByteBuf afterOverflow = Unpooled.buffer(1).writeByte(0);
+        assertFalse(channel.writeInbound(afterOverflow));
+        assertEquals(0, afterOverflow.refCnt());
+        assertNull(channel.readInbound());
+        assertFalse(channel.finish());
+    }
+
     // See CVE-2025-58057: the content is not limited, but it must still be forwarded in bounded buffers as soon as
     // it is decompressed, instead of being held until the whole input chunk is done.
     @ParameterizedTest
@@ -194,9 +310,8 @@ public class HttpContentDecompressorTest {
         byte[] body = compressZeros(encoding, STREAMED_BODY_SIZE);
         assertDecompressionIsStreamed(new HttpContentDecompressor(), encoding, body);
         assertDecompressionIsStreamed(new HttpContentDecompressor(true), encoding, body);
-        // The HttpContentDecompressor(int maxAllocation) constructor does not exist yet at this point; the
-        // assertion that a limit which is not exceeded does not make the decoders buffer the content either is
-        // restored by the CVE-2026-42587 patch.
+        // A limit that is not exceeded must not make the decoders buffer the content either.
+        assertDecompressionIsStreamed(new HttpContentDecompressor(STREAMED_BODY_SIZE), encoding, body);
     }
 
     // See CVE-2025-58057: the JZlib based decoder, used if -Dio.netty.noJdkZlibDecoder=true, is streamed as well.
@@ -315,6 +430,39 @@ public class HttpContentDecompressorTest {
         assertFalse(channel.finishAndReleaseAll());
         assertTrue(lastContentReceived, "LastHttpContent for Content-Encoding: " + contentEncoding);
         return decoded.toByteArray();
+    }
+
+    private static void assertBombRejected(HttpContentDecompressor decompressor, String contentEncoding,
+                                           byte[] compressedBody, int chunkSize) {
+        EmbeddedChannel channel = newDecompressorChannel(decompressor, contentEncoding);
+        List<Throwable> failures = new ArrayList<Throwable>();
+        long decompressed = 0;
+        for (int offset = 0; offset < compressedBody.length; offset += chunkSize) {
+            int length = Math.min(chunkSize, compressedBody.length - offset);
+            ByteBuf chunk = Unpooled.copiedBuffer(compressedBody, offset, length);
+            try {
+                channel.writeInbound(offset + length < compressedBody.length ?
+                        new DefaultHttpContent(chunk) : new DefaultLastHttpContent(chunk));
+            } catch (DecompressionException e) {
+                failures.add(e);
+            }
+            for (;;) {
+                Object msg = channel.readInbound();
+                if (msg == null) {
+                    break;
+                }
+                if (msg instanceof HttpContent) {
+                    decompressed += ((HttpContent) msg).content().readableBytes();
+                }
+                ReferenceCountUtil.release(msg);
+            }
+        }
+        channel.finishAndReleaseAll();
+
+        assertEquals(1, failures.size(), "failures for Content-Encoding: " + contentEncoding);
+        assertThat(failures.get(0)).hasMessageContaining("maximum size");
+        assertTrue(decompressed <= MAX_ALLOCATION,
+                "decompressed " + decompressed + " bytes for Content-Encoding: " + contentEncoding);
     }
 
     private static byte[] jdkCompress(ZlibWrapper wrapper, byte[] data) throws IOException {

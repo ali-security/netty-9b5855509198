@@ -22,6 +22,7 @@ import static io.netty.handler.codec.http.HttpHeaderValues.X_DEFLATE;
 import static io.netty.handler.codec.http.HttpHeaderValues.X_GZIP;
 import static io.netty.handler.codec.http.HttpHeaderValues.SNAPPY;
 import static io.netty.handler.codec.http.HttpHeaderValues.ZSTD;
+import static io.netty.util.internal.ObjectUtil.checkPositiveOrZero;
 
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.compression.Brotli;
@@ -48,12 +49,23 @@ public class HttpContentDecompressor extends HttpContentDecoder {
             "io.netty.noJdkZlibDecoder", PlatformDependent.javaVersion() < 7);
 
     private final boolean strict;
+    private final int maxAllocation;
 
     /**
      * Create a new {@link HttpContentDecompressor} in non-strict mode.
      */
     public HttpContentDecompressor() {
-        this(false);
+        this(false, 0);
+    }
+
+    /**
+     * Create a new {@link HttpContentDecompressor} in non-strict mode.
+     * @param maxAllocation
+     *            Maximum total decompressed size of a message. Must be &gt;= 0. If zero, it is not limited.
+     *            A message that exceeds it fails with a {@code DecompressionException}.
+     */
+    public HttpContentDecompressor(int maxAllocation) {
+        this(false, maxAllocation);
     }
 
     /**
@@ -63,7 +75,21 @@ public class HttpContentDecompressor extends HttpContentDecoder {
      *                  more lenient fashion.
      */
     public HttpContentDecompressor(boolean strict) {
+        this(strict, 0);
+    }
+
+    /**
+     * Create a new {@link HttpContentDecompressor}.
+     *
+     * @param strict    if {@code true} use strict handling of deflate if used, otherwise handle it in a
+     *                  more lenient fashion.
+     * @param maxAllocation
+     *             Maximum total decompressed size of a message. Must be &gt;= 0. If zero, it is not limited.
+     *             A message that exceeds it fails with a {@code DecompressionException}.
+     */
+    public HttpContentDecompressor(boolean strict, int maxAllocation) {
         this.strict = strict;
+        this.maxAllocation = checkPositiveOrZero(maxAllocation, "maxAllocation");
     }
 
     @Override
@@ -71,28 +97,33 @@ public class HttpContentDecompressor extends HttpContentDecoder {
         if (GZIP.contentEqualsIgnoreCase(contentEncoding) ||
             X_GZIP.contentEqualsIgnoreCase(contentEncoding)) {
             return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-                    ctx.channel().config(), newZlibDecoder(ZlibWrapper.GZIP));
+                    ctx.channel().config(), newZlibDecoder(ZlibWrapper.GZIP, maxAllocation),
+                    new HttpDecompressionAllocationGuard(maxAllocation));
         }
         if (DEFLATE.contentEqualsIgnoreCase(contentEncoding) ||
             X_DEFLATE.contentEqualsIgnoreCase(contentEncoding)) {
             final ZlibWrapper wrapper = strict ? ZlibWrapper.ZLIB : ZlibWrapper.ZLIB_OR_NONE;
             // To be strict, 'deflate' means ZLIB, but some servers were not implemented correctly.
             return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-                    ctx.channel().config(), newZlibDecoder(wrapper));
+                    ctx.channel().config(), newZlibDecoder(wrapper, maxAllocation),
+                    new HttpDecompressionAllocationGuard(maxAllocation));
         }
         if (Brotli.isAvailable() && BR.contentEqualsIgnoreCase(contentEncoding)) {
             return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-              ctx.channel().config(), new HttpBrotliDecoder());
+              ctx.channel().config(), new HttpBrotliDecoder(maxAllocation),
+              new HttpDecompressionAllocationGuard(maxAllocation));
         }
 
         if (SNAPPY.contentEqualsIgnoreCase(contentEncoding)) {
             return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-                    ctx.channel().config(), new SnappyFrameDecoder());
+                    ctx.channel().config(), new SnappyFrameDecoder(),
+                    new HttpDecompressionAllocationGuard(maxAllocation));
         }
 
         if (Zstd.isAvailable() && ZSTD.contentEqualsIgnoreCase(contentEncoding)) {
             return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-                    ctx.channel().config(), new HttpZstdDecoder());
+                    ctx.channel().config(), new HttpZstdDecoder(maxAllocation),
+                    new HttpDecompressionAllocationGuard(maxAllocation));
         }
 
         // 'identity' or unsupported
@@ -102,12 +133,13 @@ public class HttpContentDecompressor extends HttpContentDecoder {
     /**
      * Creates the {@link ZlibDecoder} used for {@code gzip} / {@code deflate}, choosing between the JDK and the
      * JZlib based implementation like {@link ZlibCodecFactory} does. The decoders forward their output in bounded
-     * buffers as it is produced, so the whole expansion of an input chunk is never held in memory at once.
+     * buffers as it is produced, so the whole expansion of an input chunk is never held in memory at once. A
+     * non-zero {@code maxAllocation} bounds the size of each of these buffers.
      */
-    private static ZlibDecoder newZlibDecoder(ZlibWrapper wrapper) {
+    private static ZlibDecoder newZlibDecoder(ZlibWrapper wrapper, int maxAllocation) {
         if (PlatformDependent.javaVersion() < 7 || NO_JDK_ZLIB_DECODER) {
-            return new HttpJZlibDecoder(wrapper);
+            return new HttpJZlibDecoder(wrapper, maxAllocation);
         }
-        return new HttpJdkZlibDecoder(wrapper, true);
+        return new HttpJdkZlibDecoder(wrapper, true, maxAllocation);
     }
 }
